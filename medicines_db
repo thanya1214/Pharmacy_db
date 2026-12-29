@@ -543,3 +543,995 @@ document.addEventListener("DOMContentLoaded", function () {
 
 </body>
 </html>
+=============================================================================================================================
+Refer : 5858585
+
+EDIT Option
+medicine.py
+
+from flask import Blueprint, jsonify, render_template, request 
+from database import get_db_connection
+
+medicines_bp = Blueprint("medicines", __name__)
+
+
+# GET: Retrieve all registered medicines
+@medicines_bp.route("/api/medicines", methods=["GET"])
+def get_medicines():
+
+    connection = None
+    cursor = None
+
+    try:
+
+        connection = get_db_connection()
+
+        cursor = connection.cursor(dictionary=True)
+
+        query = """
+            SELECT
+                medicine_id,
+                medicine_name,
+                medicine_code,
+                category,
+                base_unit,
+                purchase_unit,
+                units_per_pack,
+                reorder_percentage,
+                safety_stock,
+                created_at
+            FROM medicines
+            ORDER BY medicine_id DESC
+        """
+
+        cursor.execute(query)
+
+        medicines = cursor.fetchall()
+
+        return jsonify({
+            "status": "success",
+            "total": len(medicines),
+            "medicines": medicines
+        })
+
+    except Exception as e:
+
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+    finally:
+
+        if cursor:
+            cursor.close()
+
+        if connection and connection.is_connected():
+            connection.close()
+@medicines_bp.route("/medicines")
+def medicines_page():
+    return render_template("medicines.html")
+
+# POST: Add a new medicine
+@medicines_bp.route("/api/medicines", methods=["POST"])
+def add_medicine():
+
+    connection = None
+    cursor = None
+
+    try:
+        data = request.get_json()
+
+        medicine_name = data.get("medicine_name")
+        medicine_code = data.get("medicine_code")
+        category = data.get("category")
+        base_unit = data.get("base_unit")
+        purchase_unit = data.get("purchase_unit")
+        units_per_pack = data.get("units_per_pack")
+        reorder_percentage = data.get("reorder_percentage", 80)
+        safety_stock = data.get("safety_stock", 0)
+
+        if not all([
+            medicine_name,
+            medicine_code,
+            base_unit,
+            purchase_unit,
+            units_per_pack
+        ]):
+            return jsonify({
+                "status": "error",
+                "message": "Please fill in all required fields."
+            }), 400
+
+        connection = get_db_connection()
+        cursor = connection.cursor()
+
+        query = """
+            INSERT INTO medicines (
+                medicine_name,
+                medicine_code,
+                category,
+                base_unit,
+                purchase_unit,
+                units_per_pack,
+                reorder_percentage,
+                safety_stock
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        """
+
+        values = (
+            medicine_name,
+            medicine_code,
+            category,
+            base_unit,
+            purchase_unit,
+            units_per_pack,
+            reorder_percentage,
+            safety_stock
+        )
+
+        cursor.execute(query, values)
+        connection.commit()
+
+        return jsonify({
+            "status": "success",
+            "message": "Medicine added successfully!",
+            "medicine_id": cursor.lastrowid
+        }), 201
+
+    except Exception as e:
+
+        if connection:
+            connection.rollback()
+
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+    finally:
+
+        if cursor:
+            cursor.close()
+
+        if connection and connection.is_connected():
+            connection.close()
+
+
+# PUT: Update an existing medicine
+@medicines_bp.route("/api/medicines/<int:medicine_id>", methods=["PUT"])
+def update_medicine(medicine_id):
+
+    connection = None
+    cursor = None
+
+    try:
+
+        data = request.get_json()
+
+        if not data:
+            return jsonify({
+                "status": "error",
+                "message": "No medicine data received."
+            }), 400
+
+        medicine_name = data.get("medicine_name")
+        medicine_code = data.get("medicine_code")
+        category = data.get("category")
+        base_unit = data.get("base_unit")
+        purchase_unit = data.get("purchase_unit")
+        units_per_pack = data.get("units_per_pack")
+        reorder_percentage = data.get("reorder_percentage")
+        safety_stock = data.get("safety_stock")
+
+        # Validate required fields
+        if not all([
+            medicine_name,
+            medicine_code,
+            base_unit,
+            purchase_unit
+        ]) or units_per_pack is None:
+
+            return jsonify({
+                "status": "error",
+                "message": "Please fill in all required fields."
+            }), 400
+
+        if (
+            not isinstance(units_per_pack, int)
+            or isinstance(units_per_pack, bool)
+            or units_per_pack <= 0
+        ):
+            return jsonify({
+                "status": "error",
+                "message": "Units per pack must be a positive integer."
+            }), 400
+
+        try:
+            reorder_percentage = float(reorder_percentage)
+            safety_stock = float(safety_stock)
+        except (TypeError, ValueError):
+            return jsonify({
+                "status": "error",
+                "message": "Invalid reorder percentage or safety stock."
+            }), 400
+
+        if not (0 <= reorder_percentage <= 100) or safety_stock < 0:
+            return jsonify({
+                "status": "error",
+                "message": "Invalid reorder percentage or safety stock."
+            }), 400
+
+        connection = get_db_connection()
+        cursor = connection.cursor()
+
+        # Check whether the medicine exists
+        cursor.execute(
+            "SELECT medicine_id FROM medicines WHERE medicine_id = %s",
+            (medicine_id,)
+        )
+
+        existing_medicine = cursor.fetchone()
+
+        if not existing_medicine:
+            return jsonify({
+                "status": "error",
+                "message": "Medicine not found."
+            }), 404
+
+        # Update medicine details
+        query = """
+            UPDATE medicines
+            SET
+                medicine_name = %s,
+                medicine_code = %s,
+                category = %s,
+                base_unit = %s,
+                purchase_unit = %s,
+                units_per_pack = %s,
+                reorder_percentage = %s,
+                safety_stock = %s
+            WHERE medicine_id = %s
+        """
+
+        values = (
+            medicine_name,
+            medicine_code,
+            category,
+            base_unit,
+            purchase_unit,
+            units_per_pack,
+            reorder_percentage,
+            safety_stock,
+            medicine_id
+        )
+
+        cursor.execute(query, values)
+
+        connection.commit()
+
+        return jsonify({
+            "status": "success",
+            "message": "Medicine updated successfully!",
+            "medicine_id": medicine_id
+        }), 200
+
+    except Exception as e:
+
+        if connection:
+            connection.rollback()
+
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+    finally:
+
+        if cursor:
+            cursor.close()
+
+        if connection and connection.is_connected():
+            connection.close()
+
+Medicine.html
+-----------------
+from flask import Blueprint, jsonify, render_template, request 
+from database import get_db_connection
+
+medicines_bp = Blueprint("medicines", __name__)
+
+
+# GET: Retrieve all registered medicines
+@medicines_bp.route("/api/medicines", methods=["GET"])
+def get_medicines():
+
+    connection = None
+    cursor = None
+
+    try:
+
+        connection = get_db_connection()
+
+        cursor = connection.cursor(dictionary=True)
+
+        query = """
+            SELECT
+                medicine_id,
+                medicine_name,
+                medicine_code,
+                category,
+                base_unit,
+                purchase_unit,
+                units_per_pack,
+                reorder_percentage,
+                safety_stock,
+                created_at
+            FROM medicines
+            ORDER BY medicine_id DESC
+        """
+
+        cursor.execute(query)
+
+        medicines = cursor.fetchall()
+
+        return jsonify({
+            "status": "success",
+            "total": len(medicines),
+            "medicines": medicines
+        })
+
+    except Exception as e:
+
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+    finally:
+
+        if cursor:
+            cursor.close()
+
+        if connection and connection.is_connected():
+            connection.close()
+@medicines_bp.route("/medicines")
+def medicines_page():
+    return render_template("medicines.html")
+
+# POST: Add a new medicine
+@medicines_bp.route("/api/medicines", methods=["POST"])
+def add_medicine():
+
+    connection = None
+    cursor = None
+
+    try:
+        data = request.get_json()
+
+        medicine_name = data.get("medicine_name")
+        medicine_code = data.get("medicine_code")
+        category = data.get("category")
+        base_unit = data.get("base_unit")
+        purchase_unit = data.get("purchase_unit")
+        units_per_pack = data.get("units_per_pack")
+        reorder_percentage = data.get("reorder_percentage", 80)
+        safety_stock = data.get("safety_stock", 0)
+
+        if not all([
+            medicine_name,
+            medicine_code,
+            base_unit,
+            purchase_unit,
+            units_per_pack
+        ]):
+            return jsonify({
+                "status": "error",
+                "message": "Please fill in all required fields."
+            }), 400
+
+        connection = get_db_connection()
+        cursor = connection.cursor()
+
+        query = """
+            INSERT INTO medicines (
+                medicine_name,
+                medicine_code,
+                category,
+                base_unit,
+                purchase_unit,
+                units_per_pack,
+                reorder_percentage,
+                safety_stock
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        """
+
+        values = (
+            medicine_name,
+            medicine_code,
+            category,
+            base_unit,
+            purchase_unit,
+            units_per_pack,
+            reorder_percentage,
+            safety_stock
+        )
+
+        cursor.execute(query, values)
+        connection.commit()
+
+        return jsonify({
+            "status": "success",
+            "message": "Medicine added successfully!",
+            "medicine_id": cursor.lastrowid
+        }), 201
+
+    except Exception as e:
+
+        if connection:
+            connection.rollback()
+
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+    finally:
+
+        if cursor:
+            cursor.close()
+
+        if connection and connection.is_connected():
+            connection.close()
+
+
+# PUT: Update an existing medicine
+@medicines_bp.route("/api/medicines/<int:medicine_id>", methods=["PUT"])
+def update_medicine(medicine_id):
+
+    connection = None
+    cursor = None
+
+    try:
+
+        data = request.get_json()
+
+        if not data:
+            return jsonify({
+                "status": "error",
+                "message": "No medicine data received."
+            }), 400
+
+        medicine_name = data.get("medicine_name")
+        medicine_code = data.get("medicine_code")
+        category = data.get("category")
+        base_unit = data.get("base_unit")
+        purchase_unit = data.get("purchase_unit")
+        units_per_pack = data.get("units_per_pack")
+        reorder_percentage = data.get("reorder_percentage")
+        safety_stock = data.get("safety_stock")
+
+        # Validate required fields
+        if not all([
+            medicine_name,
+            medicine_code,
+            base_unit,
+            purchase_unit
+        ]) or units_per_pack is None:
+
+            return jsonify({
+                "status": "error",
+                "message": "Please fill in all required fields."
+            }), 400
+
+        if (
+            not isinstance(units_per_pack, int)
+            or isinstance(units_per_pack, bool)
+            or units_per_pack <= 0
+        ):
+            return jsonify({
+                "status": "error",
+                "message": "Units per pack must be a positive integer."
+            }), 400
+
+        try:
+            reorder_percentage = float(reorder_percentage)
+            safety_stock = float(safety_stock)
+        except (TypeError, ValueError):
+            return jsonify({
+                "status": "error",
+                "message": "Invalid reorder percentage or safety stock."
+            }), 400
+
+        if not (0 <= reorder_percentage <= 100) or safety_stock < 0:
+            return jsonify({
+                "status": "error",
+                "message": "Invalid reorder percentage or safety stock."
+            }), 400
+
+        connection = get_db_connection()
+        cursor = connection.cursor()
+
+        # Check whether the medicine exists
+        cursor.execute(
+            "SELECT medicine_id FROM medicines WHERE medicine_id = %s",
+            (medicine_id,)
+        )
+
+        existing_medicine = cursor.fetchone()
+
+        if not existing_medicine:
+            return jsonify({
+                "status": "error",
+                "message": "Medicine not found."
+            }), 404
+
+        # Update medicine details
+        query = """
+            UPDATE medicines
+            SET
+                medicine_name = %s,
+                medicine_code = %s,
+                category = %s,
+                base_unit = %s,
+                purchase_unit = %s,
+                units_per_pack = %s,
+                reorder_percentage = %s,
+                safety_stock = %s
+            WHERE medicine_id = %s
+        """
+
+        values = (
+            medicine_name,
+            medicine_code,
+            category,
+            base_unit,
+            purchase_unit,
+            units_per_pack,
+            reorder_percentage,
+            safety_stock,
+            medicine_id
+        )
+
+        cursor.execute(query, values)
+
+        connection.commit()
+
+        return jsonify({
+            "status": "success",
+            "message": "Medicine updated successfully!",
+            "medicine_id": medicine_id
+        }), 200
+
+    except Exception as e:
+
+        if connection:
+            connection.rollback()
+
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+    finally:
+
+        if cursor:
+            cursor.close()
+
+        if connection and connection.is_connected():
+            connection.close()
+
+Medicine.js
+------------
+document.addEventListener("DOMContentLoaded", function () {
+
+    // DOM elements
+    const tableBody = document.getElementById("medicineTableBody");
+    const medicineCount = document.getElementById("medicineCount");
+    const medicineError = document.getElementById("medicineError");
+
+    const addMedicineForm = document.getElementById("addMedicineForm");
+    const editMedicineForm = document.getElementById("editMedicineForm");
+
+    const addMedicineMessage = document.getElementById("addMedicineMessage");
+    const editMedicineMessage = document.getElementById("editMedicineMessage");
+
+    const saveMedicineBtn = document.getElementById("saveMedicineBtn");
+    const updateMedicineBtn = document.getElementById("updateMedicineBtn");
+
+    const addMedicineModal = bootstrap.Modal.getOrCreateInstance(
+        document.getElementById("addMedicineModal")
+    );
+
+    const editMedicineModal = bootstrap.Modal.getOrCreateInstance(
+        document.getElementById("editMedicineModal")
+    );
+
+    // Stores the currently selected medicine ID
+    let selectedMedicineId = null;
+
+
+    // FUNCTION 1: Load medicines from MySQL
+    async function loadMedicines() {
+
+        try {
+
+            const response = await fetch("/api/medicines");
+
+            if (!response.ok) {
+                throw new Error("Unable to retrieve medicines.");
+            }
+
+            const data = await response.json();
+
+            if (data.status !== "success") {
+                throw new Error(data.message || "Something went wrong.");
+            }
+
+            medicineCount.textContent = data.total + " Medicines";
+
+            tableBody.innerHTML = "";
+            medicineError.textContent = "";
+
+            if (data.medicines.length === 0) {
+
+                tableBody.innerHTML = `
+                    <tr>
+                        <td colspan="10" class="text-center">
+                            No medicines found.
+                        </td>
+                    </tr>
+                `;
+
+                return;
+
+            }
+
+
+            // Generate table rows
+            data.medicines.forEach(medicine => {
+
+                const row = document.createElement("tr");
+
+                const values = [
+                    medicine.medicine_id,
+                    medicine.medicine_name,
+                    medicine.medicine_code || "-",
+                    medicine.category || "-",
+                    medicine.base_unit,
+                    medicine.purchase_unit,
+                    medicine.units_per_pack,
+                    medicine.reorder_percentage,
+                    medicine.safety_stock
+                ];
+
+                values.forEach(value => {
+
+                    const cell = document.createElement("td");
+
+                    cell.textContent = value ?? "-";
+
+                    row.appendChild(cell);
+
+                });
+
+
+                // Create Actions column
+                const actionCell = document.createElement("td");
+
+                const editButton = document.createElement("button");
+
+                editButton.type = "button";
+                editButton.className = "btn btn-sm btn-warning";
+                editButton.textContent = "Edit";
+                editButton.dataset.medicineId = medicine.medicine_id;
+
+                actionCell.appendChild(editButton);
+
+                row.appendChild(actionCell);
+
+                tableBody.appendChild(row);
+
+            });
+
+        } catch (error) {
+
+            medicineError.textContent = error.message;
+
+            tableBody.innerHTML = `
+                <tr>
+                    <td colspan="10" class="text-center text-danger">
+                        Failed to load medicines.
+                    </td>
+                </tr>
+            `;
+
+        }
+
+    }
+
+
+    // FUNCTION 2: Collect and validate form data
+    function getMedicineFormData(form) {
+
+        const formData = new FormData(form);
+
+        const medicineData = {
+
+            medicine_name: formData.get("medicine_name").trim(),
+
+            medicine_code: formData.get("medicine_code").trim(),
+
+            category: formData.get("category").trim(),
+
+            base_unit: formData.get("base_unit"),
+
+            purchase_unit: formData.get("purchase_unit"),
+
+            units_per_pack: Number(formData.get("units_per_pack")),
+
+            reorder_percentage: Number(formData.get("reorder_percentage")),
+
+            safety_stock: Number(formData.get("safety_stock"))
+
+        };
+
+
+        if (
+            !medicineData.medicine_name ||
+            !medicineData.medicine_code ||
+            !medicineData.base_unit ||
+            !medicineData.purchase_unit ||
+            !Number.isInteger(medicineData.units_per_pack) ||
+            medicineData.units_per_pack <= 0 ||
+            !Number.isFinite(medicineData.reorder_percentage) ||
+            medicineData.reorder_percentage < 0 ||
+            medicineData.reorder_percentage > 100 ||
+            !Number.isFinite(medicineData.safety_stock) ||
+            medicineData.safety_stock < 0
+        ) {
+
+            throw new Error("Please enter valid medicine details.");
+
+        }
+
+        return medicineData;
+
+    }
+
+
+    // FUNCTION 3: Add a new medicine
+    addMedicineForm.addEventListener("submit", async function (event) {
+
+        event.preventDefault();
+
+        addMedicineMessage.textContent = "";
+
+        try {
+
+            const medicineData = getMedicineFormData(addMedicineForm);
+
+            saveMedicineBtn.disabled = true;
+            saveMedicineBtn.textContent = "Saving...";
+
+            const response = await fetch("/api/medicines", {
+
+                method: "POST",
+
+                headers: {
+                    "Content-Type": "application/json"
+                },
+
+                body: JSON.stringify(medicineData)
+
+            });
+
+            const result = await response.json();
+
+            if (!response.ok || result.status !== "success") {
+
+                throw new Error(
+                    result.message || "Unable to add medicine."
+                );
+
+            }
+
+            addMedicineMessage.textContent = result.message;
+
+            addMedicineMessage.className = "text-success mt-3";
+
+            addMedicineForm.reset();
+
+            await loadMedicines();
+
+            setTimeout(() => {
+
+                addMedicineModal.hide();
+
+                addMedicineMessage.textContent = "";
+
+            }, 1000);
+
+        } catch (error) {
+
+            addMedicineMessage.textContent = error.message;
+
+            addMedicineMessage.className = "text-danger mt-3";
+
+        } finally {
+
+            saveMedicineBtn.disabled = false;
+            saveMedicineBtn.textContent = "Save Medicine";
+
+        }
+
+    });
+
+
+    // FUNCTION 4: Open Edit Medicine modal
+    tableBody.addEventListener("click", async function (event) {
+
+        const editButton = event.target.closest("button[data-medicine-id]");
+
+        if (!editButton) {
+            return;
+        }
+
+        selectedMedicineId = editButton.dataset.medicineId;
+
+        editMedicineMessage.textContent = "";
+
+        try {
+
+            // Retrieve the latest medicine details
+            const response = await fetch("/api/medicines");
+
+            if (!response.ok) {
+                throw new Error("Unable to retrieve medicine details.");
+            }
+
+            const data = await response.json();
+
+            if (data.status !== "success") {
+                throw new Error(data.message || "Unable to retrieve medicines.");
+            }
+
+            const medicine = data.medicines.find(
+                item => String(item.medicine_id) === selectedMedicineId
+            );
+
+            if (!medicine) {
+                throw new Error("Medicine not found.");
+            }
+
+
+            // Populate Edit Medicine form
+            editMedicineForm.elements["medicine_name"].value =
+                medicine.medicine_name;
+
+            editMedicineForm.elements["medicine_code"].value =
+                medicine.medicine_code || "";
+
+            editMedicineForm.elements["category"].value =
+                medicine.category || "";
+
+            editMedicineForm.elements["base_unit"].value =
+                medicine.base_unit;
+
+            editMedicineForm.elements["purchase_unit"].value =
+                medicine.purchase_unit;
+
+            editMedicineForm.elements["units_per_pack"].value =
+                medicine.units_per_pack;
+
+            editMedicineForm.elements["reorder_percentage"].value =
+                medicine.reorder_percentage;
+
+            editMedicineForm.elements["safety_stock"].value =
+                medicine.safety_stock;
+
+
+            editMedicineModal.show();
+
+        } catch (error) {
+
+            medicineError.textContent = error.message;
+
+        }
+
+    });
+
+
+    // FUNCTION 5: Update an existing medicine
+    editMedicineForm.addEventListener("submit", async function (event) {
+
+        event.preventDefault();
+
+        editMedicineMessage.textContent = "";
+
+        try {
+
+            if (selectedMedicineId === null) {
+                throw new Error("No medicine selected.");
+            }
+
+            const medicineData = getMedicineFormData(editMedicineForm);
+
+            updateMedicineBtn.disabled = true;
+            updateMedicineBtn.textContent = "Updating...";
+
+
+            // Send PUT request to Flask
+            const response = await fetch(
+                `/api/medicines/${selectedMedicineId}`,
+                {
+
+                    method: "PUT",
+
+                    headers: {
+                        "Content-Type": "application/json"
+                    },
+
+                    body: JSON.stringify(medicineData)
+
+                }
+            );
+
+
+            const result = await response.json();
+
+
+            if (!response.ok || result.status !== "success") {
+
+                throw new Error(
+                    result.message || "Unable to update medicine."
+                );
+
+            }
+
+
+            // Display success message
+            editMedicineMessage.textContent = result.message;
+
+            editMedicineMessage.className = "text-success mt-3";
+
+
+            // Refresh medicine table
+            await loadMedicines();
+
+
+            // Close modal
+            setTimeout(() => {
+
+                editMedicineModal.hide();
+
+                editMedicineMessage.textContent = "";
+
+                selectedMedicineId = null;
+
+            }, 1000);
+
+
+        } catch (error) {
+
+            editMedicineMessage.textContent = error.message;
+
+            editMedicineMessage.className = "text-danger mt-3";
+
+        } finally {
+
+            updateMedicineBtn.disabled = false;
+
+            updateMedicineBtn.textContent = "Update Medicine";
+
+        }
+
+    });
+
+
+    // Initial medicine loading
+    loadMedicines();
+
+});
