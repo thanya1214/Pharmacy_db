@@ -543,3 +543,1059 @@ document.addEventListener("DOMContentLoaded", function () {
 
 </body>
 </html>
+=================================================================================================================================================================================================
+
+EDIT OPTION
+
+from flask import Blueprint, jsonify, render_template, request 
+from database import get_db_connection
+
+medicines_bp = Blueprint("medicines", __name__)
+
+
+# GET: Retrieve all registered medicines
+@medicines_bp.route("/api/medicines", methods=["GET"])
+def get_medicines():
+
+    connection = None
+    cursor = None
+
+    try:
+
+        connection = get_db_connection()
+
+        cursor = connection.cursor(dictionary=True)
+
+        query = """
+            SELECT
+                medicine_id,
+                medicine_name,
+                medicine_code,
+                category,
+                base_unit,
+                purchase_unit,
+                units_per_pack,
+                reorder_percentage,
+                safety_stock,
+                created_at
+            FROM medicines
+            ORDER BY medicine_id DESC
+        """
+
+        cursor.execute(query)
+
+        medicines = cursor.fetchall()
+
+        return jsonify({
+            "status": "success",
+            "total": len(medicines),
+            "medicines": medicines
+        })
+
+    except Exception as e:
+
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+    finally:
+
+        if cursor:
+            cursor.close()
+
+        if connection and connection.is_connected():
+            connection.close()
+@medicines_bp.route("/medicines")
+def medicines_page():
+    return render_template("medicines.html")
+
+# POST: Add a new medicine
+@medicines_bp.route("/api/medicines", methods=["POST"])
+def add_medicine():
+
+    connection = None
+    cursor = None
+
+    try:
+        data = request.get_json()
+
+        medicine_name = data.get("medicine_name")
+        medicine_code = data.get("medicine_code")
+        category = data.get("category")
+        base_unit = data.get("base_unit")
+        purchase_unit = data.get("purchase_unit")
+        units_per_pack = data.get("units_per_pack")
+        reorder_percentage = data.get("reorder_percentage", 80)
+        safety_stock = data.get("safety_stock", 0)
+
+        if not all([
+            medicine_name,
+            medicine_code,
+            base_unit,
+            purchase_unit,
+            units_per_pack
+        ]):
+            return jsonify({
+                "status": "error",
+                "message": "Please fill in all required fields."
+            }), 400
+
+        connection = get_db_connection()
+        cursor = connection.cursor()
+
+        query = """
+            INSERT INTO medicines (
+                medicine_name,
+                medicine_code,
+                category,
+                base_unit,
+                purchase_unit,
+                units_per_pack,
+                reorder_percentage,
+                safety_stock
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        """
+
+        values = (
+            medicine_name,
+            medicine_code,
+            category,
+            base_unit,
+            purchase_unit,
+            units_per_pack,
+            reorder_percentage,
+            safety_stock
+        )
+
+        cursor.execute(query, values)
+        connection.commit()
+
+        return jsonify({
+            "status": "success",
+            "message": "Medicine added successfully!",
+            "medicine_id": cursor.lastrowid
+        }), 201
+
+    except Exception as e:
+
+        if connection:
+            connection.rollback()
+
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+    finally:
+
+        if cursor:
+            cursor.close()
+
+        if connection and connection.is_connected():
+            connection.close()
+
+
+# PUT: Update an existing medicine
+@medicines_bp.route("/api/medicines/<int:medicine_id>", methods=["PUT"])
+def update_medicine(medicine_id):
+
+    connection = None
+    cursor = None
+
+    try:
+
+        data = request.get_json()
+
+        if not data:
+            return jsonify({
+                "status": "error",
+                "message": "No medicine data received."
+            }), 400
+
+        medicine_name = data.get("medicine_name")
+        medicine_code = data.get("medicine_code")
+        category = data.get("category")
+        base_unit = data.get("base_unit")
+        purchase_unit = data.get("purchase_unit")
+        units_per_pack = data.get("units_per_pack")
+        reorder_percentage = data.get("reorder_percentage")
+        safety_stock = data.get("safety_stock")
+
+        # Validate required fields
+        if not all([
+            medicine_name,
+            medicine_code,
+            base_unit,
+            purchase_unit
+        ]) or units_per_pack is None:
+
+            return jsonify({
+                "status": "error",
+                "message": "Please fill in all required fields."
+            }), 400
+
+        if (
+            not isinstance(units_per_pack, int)
+            or isinstance(units_per_pack, bool)
+            or units_per_pack <= 0
+        ):
+            return jsonify({
+                "status": "error",
+                "message": "Units per pack must be a positive integer."
+            }), 400
+
+        try:
+            reorder_percentage = float(reorder_percentage)
+            safety_stock = float(safety_stock)
+        except (TypeError, ValueError):
+            return jsonify({
+                "status": "error",
+                "message": "Invalid reorder percentage or safety stock."
+            }), 400
+
+        if not (0 <= reorder_percentage <= 100) or safety_stock < 0:
+            return jsonify({
+                "status": "error",
+                "message": "Invalid reorder percentage or safety stock."
+            }), 400
+
+        connection = get_db_connection()
+        cursor = connection.cursor()
+
+        # Check whether the medicine exists
+        cursor.execute(
+            "SELECT medicine_id FROM medicines WHERE medicine_id = %s",
+            (medicine_id,)
+        )
+
+        existing_medicine = cursor.fetchone()
+
+        if not existing_medicine:
+            return jsonify({
+                "status": "error",
+                "message": "Medicine not found."
+            }), 404
+
+        # Update medicine details
+        query = """
+            UPDATE medicines
+            SET
+                medicine_name = %s,
+                medicine_code = %s,
+                category = %s,
+                base_unit = %s,
+                purchase_unit = %s,
+                units_per_pack = %s,
+                reorder_percentage = %s,
+                safety_stock = %s
+            WHERE medicine_id = %s
+        """
+
+        values = (
+            medicine_name,
+            medicine_code,
+            category,
+            base_unit,
+            purchase_unit,
+            units_per_pack,
+            reorder_percentage,
+            safety_stock,
+            medicine_id
+        )
+
+        cursor.execute(query, values)
+
+        connection.commit()
+
+        return jsonify({
+            "status": "success",
+            "message": "Medicine updated successfully!",
+            "medicine_id": medicine_id
+        }), 200
+
+    except Exception as e:
+
+        if connection:
+            connection.rollback()
+
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+    finally:
+
+        if cursor:
+            cursor.close()
+
+        if connection and connection.is_connected():
+            connection.close()
+
+HTML -- medicine.html
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>Medicine Management</title>
+
+    <link
+        href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+        rel="stylesheet"
+    >
+
+    <link rel="stylesheet"
+          href="{{ url_for('static', filename='css/dashboard.css') }}">
+</head>
+
+<body>
+
+<div class="container-fluid py-4 px-4">
+
+    <!-- Page Header -->
+    <div class="d-flex justify-content-between align-items-center mb-4">
+
+        <div>
+            <h2>Medicine Management</h2>
+            <p class="text-muted mb-0">
+                View and manage your pharmacy medicines
+            </p>
+        </div>
+
+        <button class="btn btn-primary"
+                type="button"
+                data-bs-toggle="modal"
+                data-bs-target="#addMedicineModal">
+            + Add Medicine
+        </button>
+
+    </div>
+
+
+    <!-- Medicine List -->
+    <div class="card shadow-sm">
+        <div class="card-body">
+
+            <div class="d-flex justify-content-between
+                        align-items-center mb-3">
+
+                <h5 class="mb-0">Medicine List</h5>
+
+                <span class="badge bg-primary" id="medicineCount">
+                    Loading...
+                </span>
+
+            </div>
+
+            <div class="table-responsive">
+
+                <table class="table table-bordered table-hover align-middle">
+
+                    <thead class="table-light">
+                        <tr>
+                            <th>ID</th>
+                            <th>Medicine Name</th>
+                            <th>Medicine Code</th>
+                            <th>Category</th>
+                            <th>Base Unit</th>
+                            <th>Purchase Unit</th>
+                            <th>Units Per Pack</th>
+                            <th>Reorder %</th>
+                            <th>Safety Stock</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+
+                    <tbody id="medicineTableBody">
+
+                        <tr>
+                            <td colspan="10" class="text-center">
+                                Loading medicines...
+                            </td>
+                        </tr>
+
+                    </tbody>
+
+                </table>
+
+            </div>
+
+            <p id="medicineError" class="text-danger mb-0"></p>
+
+        </div>
+    </div>
+
+</div>
+
+
+<!-- ADD MEDICINE MODAL -->
+<div class="modal fade" id="addMedicineModal" tabindex="-1">
+
+    <div class="modal-dialog modal-lg">
+
+        <div class="modal-content">
+
+            <div class="modal-header">
+
+                <h5 class="modal-title">Add New Medicine</h5>
+
+                <button type="button"
+                        class="btn-close"
+                        data-bs-dismiss="modal">
+                </button>
+
+            </div>
+
+            <div class="modal-body">
+
+                <form id="addMedicineForm">
+
+                    <div class="row g-3">
+
+                        <div class="col-md-6">
+                            <label class="form-label">Medicine Name *</label>
+                            <input type="text" class="form-control"
+                                   name="medicine_name" required>
+                        </div>
+
+                        <div class="col-md-6">
+                            <label class="form-label">Medicine Code *</label>
+                            <input type="text" class="form-control"
+                                   name="medicine_code" required>
+                        </div>
+
+                        <div class="col-md-6">
+                            <label class="form-label">Category</label>
+                            <input type="text" class="form-control"
+                                   name="category">
+                        </div>
+
+                        <div class="col-md-6">
+                            <label class="form-label">Base Unit *</label>
+                            <select class="form-select"
+                                    name="base_unit" required>
+                                <option value="">Select Unit</option>
+                                <option value="Tablet">Tablet</option>
+                                <option value="Capsule">Capsule</option>
+                                <option value="Bottle">Bottle</option>
+                                <option value="Vial">Vial</option>
+                                <option value="Ampoule">Ampoule</option>
+                                <option value="Piece">Piece</option>
+                            </select>
+                        </div>
+
+                        <div class="col-md-6">
+                            <label class="form-label">Purchase Unit *</label>
+                            <select class="form-select"
+                                    name="purchase_unit" required>
+                                <option value="">Select Purchase Unit</option>
+                                <option value="Strip">Strip</option>
+                                <option value="Box">Box</option>
+                                <option value="Bottle">Bottle</option>
+                                <option value="Pack">Pack</option>
+                                <option value="Piece">Piece</option>
+                            </select>
+                        </div>
+
+                        <div class="col-md-6">
+                            <label class="form-label">Units Per Pack *</label>
+                            <input type="number" class="form-control"
+                                   name="units_per_pack"
+                                   min="1" step="1" required>
+                        </div>
+
+                        <div class="col-md-6">
+                            <label class="form-label">Reorder Percentage</label>
+                            <input type="number" class="form-control"
+                                   name="reorder_percentage"
+                                   value="80" min="0" max="100"
+                                   step="0.01">
+                        </div>
+
+                        <div class="col-md-6">
+                            <label class="form-label">Safety Stock</label>
+                            <input type="number" class="form-control"
+                                   name="safety_stock"
+                                   value="0" min="0" step="0.001">
+                        </div>
+
+                    </div>
+
+                    <div id="addMedicineMessage" class="mt-3"></div>
+
+                    <div class="modal-footer px-0 pb-0 mt-3">
+
+                        <button type="button"
+                                class="btn btn-secondary"
+                                data-bs-dismiss="modal">
+                            Cancel
+                        </button>
+
+                        <button type="submit"
+                                class="btn btn-primary"
+                                id="saveMedicineBtn">
+                            Save Medicine
+                        </button>
+
+                    </div>
+
+                </form>
+
+            </div>
+
+        </div>
+
+    </div>
+
+</div>
+
+
+<!-- EDIT MEDICINE MODAL -->
+<div class="modal fade" id="editMedicineModal" tabindex="-1">
+
+    <div class="modal-dialog modal-lg">
+
+        <div class="modal-content">
+
+            <div class="modal-header">
+
+                <h5 class="modal-title">Edit Medicine</h5>
+
+                <button type="button"
+                        class="btn-close"
+                        data-bs-dismiss="modal">
+                </button>
+
+            </div>
+
+            <div class="modal-body">
+
+                <form id="editMedicineForm">
+
+                    <div class="row g-3">
+
+                        <div class="col-md-6">
+                            <label class="form-label">Medicine Name *</label>
+                            <input type="text" class="form-control"
+                                   name="medicine_name" required>
+                        </div>
+
+                        <div class="col-md-6">
+                            <label class="form-label">Medicine Code *</label>
+                            <input type="text" class="form-control"
+                                   name="medicine_code" required>
+                        </div>
+
+                        <div class="col-md-6">
+                            <label class="form-label">Category</label>
+                            <input type="text" class="form-control"
+                                   name="category">
+                        </div>
+
+                        <div class="col-md-6">
+                            <label class="form-label">Base Unit *</label>
+                            <select class="form-select"
+                                    name="base_unit" required>
+                                <option value="">Select Unit</option>
+                                <option value="Tablet">Tablet</option>
+                                <option value="Capsule">Capsule</option>
+                                <option value="Bottle">Bottle</option>
+                                <option value="Vial">Vial</option>
+                                <option value="Ampoule">Ampoule</option>
+                                <option value="Piece">Piece</option>
+                            </select>
+                        </div>
+
+                        <div class="col-md-6">
+                            <label class="form-label">Purchase Unit *</label>
+                            <select class="form-select"
+                                    name="purchase_unit" required>
+                                <option value="">Select Purchase Unit</option>
+                                <option value="Strip">Strip</option>
+                                <option value="Box">Box</option>
+                                <option value="Bottle">Bottle</option>
+                                <option value="Pack">Pack</option>
+                                <option value="Piece">Piece</option>
+                            </select>
+                        </div>
+
+                        <div class="col-md-6">
+                            <label class="form-label">Units Per Pack *</label>
+                            <input type="number" class="form-control"
+                                   name="units_per_pack"
+                                   min="1" step="1" required>
+                        </div>
+
+                        <div class="col-md-6">
+                            <label class="form-label">Reorder Percentage</label>
+                            <input type="number" class="form-control"
+                                   name="reorder_percentage"
+                                   min="0" max="100"
+                                   step="0.01" required>
+                        </div>
+
+                        <div class="col-md-6">
+                            <label class="form-label">Safety Stock</label>
+                            <input type="number" class="form-control"
+                                   name="safety_stock"
+                                   min="0" step="0.001" required>
+                        </div>
+
+                    </div>
+
+                    <div id="editMedicineMessage" class="mt-3"></div>
+
+                    <div class="modal-footer px-0 pb-0 mt-3">
+
+                        <button type="button"
+                                class="btn btn-secondary"
+                                data-bs-dismiss="modal">
+                            Cancel
+                        </button>
+
+                        <button type="submit"
+                                class="btn btn-success"
+                                id="updateMedicineBtn">
+                            Update Medicine
+                        </button>
+
+                    </div>
+
+                </form>
+
+            </div>
+
+        </div>
+
+    </div>
+
+</div>
+
+
+<!-- Bootstrap JavaScript -->
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js">
+</script>
+
+<!-- Medicine JavaScript -->
+<script src="{{ url_for('static', filename='js/medicines.js') }}">
+</script>
+
+</body>
+</html>
+
+JS - medicine.js
+
+document.addEventListener("DOMContentLoaded", function () {
+
+    // DOM elements
+    const tableBody = document.getElementById("medicineTableBody");
+    const medicineCount = document.getElementById("medicineCount");
+    const medicineError = document.getElementById("medicineError");
+
+    const addMedicineForm = document.getElementById("addMedicineForm");
+    const editMedicineForm = document.getElementById("editMedicineForm");
+
+    const addMedicineMessage = document.getElementById("addMedicineMessage");
+    const editMedicineMessage = document.getElementById("editMedicineMessage");
+
+    const saveMedicineBtn = document.getElementById("saveMedicineBtn");
+    const updateMedicineBtn = document.getElementById("updateMedicineBtn");
+
+    const addMedicineModal = bootstrap.Modal.getOrCreateInstance(
+        document.getElementById("addMedicineModal")
+    );
+
+    const editMedicineModal = bootstrap.Modal.getOrCreateInstance(
+        document.getElementById("editMedicineModal")
+    );
+
+    // Stores the currently selected medicine ID
+    let selectedMedicineId = null;
+
+
+    // FUNCTION 1: Load medicines from MySQL
+    async function loadMedicines() {
+
+        try {
+
+            const response = await fetch("/api/medicines");
+
+            if (!response.ok) {
+                throw new Error("Unable to retrieve medicines.");
+            }
+
+            const data = await response.json();
+
+            if (data.status !== "success") {
+                throw new Error(data.message || "Something went wrong.");
+            }
+
+            medicineCount.textContent = data.total + " Medicines";
+
+            tableBody.innerHTML = "";
+            medicineError.textContent = "";
+
+            if (data.medicines.length === 0) {
+
+                tableBody.innerHTML = `
+                    <tr>
+                        <td colspan="10" class="text-center">
+                            No medicines found.
+                        </td>
+                    </tr>
+                `;
+
+                return;
+
+            }
+
+
+            // Generate table rows
+            data.medicines.forEach(medicine => {
+
+                const row = document.createElement("tr");
+
+                const values = [
+                    medicine.medicine_id,
+                    medicine.medicine_name,
+                    medicine.medicine_code || "-",
+                    medicine.category || "-",
+                    medicine.base_unit,
+                    medicine.purchase_unit,
+                    medicine.units_per_pack,
+                    medicine.reorder_percentage,
+                    medicine.safety_stock
+                ];
+
+                values.forEach(value => {
+
+                    const cell = document.createElement("td");
+
+                    cell.textContent = value ?? "-";
+
+                    row.appendChild(cell);
+
+                });
+
+
+                // Create Actions column
+                const actionCell = document.createElement("td");
+
+                const editButton = document.createElement("button");
+
+                editButton.type = "button";
+                editButton.className = "btn btn-sm btn-warning";
+                editButton.textContent = "Edit";
+                editButton.dataset.medicineId = medicine.medicine_id;
+
+                actionCell.appendChild(editButton);
+
+                row.appendChild(actionCell);
+
+                tableBody.appendChild(row);
+
+            });
+
+        } catch (error) {
+
+            medicineError.textContent = error.message;
+
+            tableBody.innerHTML = `
+                <tr>
+                    <td colspan="10" class="text-center text-danger">
+                        Failed to load medicines.
+                    </td>
+                </tr>
+            `;
+
+        }
+
+    }
+
+
+    // FUNCTION 2: Collect and validate form data
+    function getMedicineFormData(form) {
+
+        const formData = new FormData(form);
+
+        const medicineData = {
+
+            medicine_name: formData.get("medicine_name").trim(),
+
+            medicine_code: formData.get("medicine_code").trim(),
+
+            category: formData.get("category").trim(),
+
+            base_unit: formData.get("base_unit"),
+
+            purchase_unit: formData.get("purchase_unit"),
+
+            units_per_pack: Number(formData.get("units_per_pack")),
+
+            reorder_percentage: Number(formData.get("reorder_percentage")),
+
+            safety_stock: Number(formData.get("safety_stock"))
+
+        };
+
+
+        if (
+            !medicineData.medicine_name ||
+            !medicineData.medicine_code ||
+            !medicineData.base_unit ||
+            !medicineData.purchase_unit ||
+            !Number.isInteger(medicineData.units_per_pack) ||
+            medicineData.units_per_pack <= 0 ||
+            !Number.isFinite(medicineData.reorder_percentage) ||
+            medicineData.reorder_percentage < 0 ||
+            medicineData.reorder_percentage > 100 ||
+            !Number.isFinite(medicineData.safety_stock) ||
+            medicineData.safety_stock < 0
+        ) {
+
+            throw new Error("Please enter valid medicine details.");
+
+        }
+
+        return medicineData;
+
+    }
+
+
+    // FUNCTION 3: Add a new medicine
+    addMedicineForm.addEventListener("submit", async function (event) {
+
+        event.preventDefault();
+
+        addMedicineMessage.textContent = "";
+
+        try {
+
+            const medicineData = getMedicineFormData(addMedicineForm);
+
+            saveMedicineBtn.disabled = true;
+            saveMedicineBtn.textContent = "Saving...";
+
+            const response = await fetch("/api/medicines", {
+
+                method: "POST",
+
+                headers: {
+                    "Content-Type": "application/json"
+                },
+
+                body: JSON.stringify(medicineData)
+
+            });
+
+            const result = await response.json();
+
+            if (!response.ok || result.status !== "success") {
+
+                throw new Error(
+                    result.message || "Unable to add medicine."
+                );
+
+            }
+
+            addMedicineMessage.textContent = result.message;
+
+            addMedicineMessage.className = "text-success mt-3";
+
+            addMedicineForm.reset();
+
+            await loadMedicines();
+
+            setTimeout(() => {
+
+                addMedicineModal.hide();
+
+                addMedicineMessage.textContent = "";
+
+            }, 1000);
+
+        } catch (error) {
+
+            addMedicineMessage.textContent = error.message;
+
+            addMedicineMessage.className = "text-danger mt-3";
+
+        } finally {
+
+            saveMedicineBtn.disabled = false;
+            saveMedicineBtn.textContent = "Save Medicine";
+
+        }
+
+    });
+
+
+    // FUNCTION 4: Open Edit Medicine modal
+    tableBody.addEventListener("click", async function (event) {
+
+        const editButton = event.target.closest("button[data-medicine-id]");
+
+        if (!editButton) {
+            return;
+        }
+
+        selectedMedicineId = editButton.dataset.medicineId;
+
+        editMedicineMessage.textContent = "";
+
+        try {
+
+            // Retrieve the latest medicine details
+            const response = await fetch("/api/medicines");
+
+            if (!response.ok) {
+                throw new Error("Unable to retrieve medicine details.");
+            }
+
+            const data = await response.json();
+
+            if (data.status !== "success") {
+                throw new Error(data.message || "Unable to retrieve medicines.");
+            }
+
+            const medicine = data.medicines.find(
+                item => String(item.medicine_id) === selectedMedicineId
+            );
+
+            if (!medicine) {
+                throw new Error("Medicine not found.");
+            }
+
+
+            // Populate Edit Medicine form
+            editMedicineForm.elements["medicine_name"].value =
+                medicine.medicine_name;
+
+            editMedicineForm.elements["medicine_code"].value =
+                medicine.medicine_code || "";
+
+            editMedicineForm.elements["category"].value =
+                medicine.category || "";
+
+            editMedicineForm.elements["base_unit"].value =
+                medicine.base_unit;
+
+            editMedicineForm.elements["purchase_unit"].value =
+                medicine.purchase_unit;
+
+            editMedicineForm.elements["units_per_pack"].value =
+                medicine.units_per_pack;
+
+            editMedicineForm.elements["reorder_percentage"].value =
+                medicine.reorder_percentage;
+
+            editMedicineForm.elements["safety_stock"].value =
+                medicine.safety_stock;
+
+
+            editMedicineModal.show();
+
+        } catch (error) {
+
+            medicineError.textContent = error.message;
+
+        }
+
+    });
+
+
+    // FUNCTION 5: Update an existing medicine
+    editMedicineForm.addEventListener("submit", async function (event) {
+
+        event.preventDefault();
+
+        editMedicineMessage.textContent = "";
+
+        try {
+
+            if (selectedMedicineId === null) {
+                throw new Error("No medicine selected.");
+            }
+
+            const medicineData = getMedicineFormData(editMedicineForm);
+
+            updateMedicineBtn.disabled = true;
+            updateMedicineBtn.textContent = "Updating...";
+
+
+            // Send PUT request to Flask
+            const response = await fetch(
+                `/api/medicines/${selectedMedicineId}`,
+                {
+
+                    method: "PUT",
+
+                    headers: {
+                        "Content-Type": "application/json"
+                    },
+
+                    body: JSON.stringify(medicineData)
+
+                }
+            );
+
+
+            const result = await response.json();
+
+
+            if (!response.ok || result.status !== "success") {
+
+                throw new Error(
+                    result.message || "Unable to update medicine."
+                );
+
+            }
+
+
+            // Display success message
+            editMedicineMessage.textContent = result.message;
+
+            editMedicineMessage.className = "text-success mt-3";
+
+
+            // Refresh medicine table
+            await loadMedicines();
+
+
+            // Close modal
+            setTimeout(() => {
+
+                editMedicineModal.hide();
+
+                editMedicineMessage.textContent = "";
+
+                selectedMedicineId = null;
+
+            }, 1000);
+
+
+        } catch (error) {
+
+            editMedicineMessage.textContent = error.message;
+
+            editMedicineMessage.className = "text-danger mt-3";
+
+        } finally {
+
+            updateMedicineBtn.disabled = false;
+
+            updateMedicineBtn.textContent = "Update Medicine";
+
+        }
+
+    });
+
+
+    // Initial medicine loading
+    loadMedicines();
+
+});
