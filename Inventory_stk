@@ -1,0 +1,1794 @@
+STOCK.PY
+
+from flask import Blueprint, jsonify, request
+from database import get_db_connection
+from decimal import Decimal, InvalidOperation
+from datetime import date
+
+stock_bp = Blueprint("stock", __name__)
+
+
+def close_db(connection, cursor):
+    if cursor:
+        cursor.close()
+
+    if connection and connection.is_connected():
+        connection.close()
+
+
+def get_quantity(value, field_name):
+    try:
+        quantity = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError(f"Invalid {field_name}.")
+
+    if not quantity.is_finite() or quantity <= 0:
+        raise ValueError(f"{field_name} must be greater than zero.")
+
+    return quantity
+
+
+def get_total_stock(cursor, medicine_id):
+    cursor.execute("""
+        SELECT COALESCE(SUM(quantity_available), 0) AS total_stock
+        FROM batches
+        WHERE medicine_id = %s
+    """, (medicine_id,))
+
+    return Decimal(str(cursor.fetchone()["total_stock"]))
+
+
+# 1. VIEW STOCK FOR ALL MEDICINES
+@stock_bp.route("/api/stock", methods=["GET"])
+def get_stock():
+
+    connection = None
+    cursor = None
+
+    try:
+        connection = get_db_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        cursor.execute("""
+            SELECT
+                m.medicine_id,
+                m.medicine_name,
+                m.medicine_code,
+                m.base_unit,
+                m.purchase_unit,
+                m.units_per_pack,
+                m.reorder_percentage,
+                m.safety_stock,
+                COALESCE(SUM(b.quantity_available), 0)
+                    AS available_stock
+            FROM medicines m
+            LEFT JOIN batches b
+                ON m.medicine_id = b.medicine_id
+            GROUP BY
+                m.medicine_id,
+                m.medicine_name,
+                m.medicine_code,
+                m.base_unit,
+                m.purchase_unit,
+                m.units_per_pack,
+                m.reorder_percentage,
+                m.safety_stock
+            ORDER BY m.medicine_name
+        """)
+
+        medicines = cursor.fetchall()
+
+        return jsonify({
+            "status": "success",
+            "medicines": medicines
+        })
+
+    except Exception as e:
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+    finally:
+        close_db(connection, cursor)
+
+
+# 2. VIEW BATCHES FOR ONE MEDICINE
+@stock_bp.route("/api/stock/medicine/<int:medicine_id>/batches",
+                methods=["GET"])
+def get_medicine_batches(medicine_id):
+
+    connection = None
+    cursor = None
+
+    try:
+        connection = get_db_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        cursor.execute("""
+            SELECT
+                batch_id,
+                medicine_id,
+                batch_number,
+                expiry_date,
+                packs_received,
+                units_per_pack_snapshot,
+                quantity_received,
+                quantity_available,
+                received_date
+            FROM batches
+            WHERE medicine_id = %s
+            ORDER BY expiry_date ASC
+        """, (medicine_id,))
+
+        batches = cursor.fetchall()
+
+        return jsonify({
+            "status": "success",
+            "batches": batches
+        })
+
+    except Exception as e:
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+    finally:
+        close_db(connection, cursor)
+
+
+# 3. RECEIVE NEW STOCK
+@stock_bp.route("/api/stock/receive", methods=["POST"])
+def receive_stock():
+
+    connection = None
+    cursor = None
+
+    try:
+        data = request.get_json(silent=True) or {}
+
+        medicine_id = int(data.get("medicine_id"))
+        batch_number = str(data.get("batch_number", "")).strip()
+        expiry_date = str(data.get("expiry_date", "")).strip()
+
+        packs_received = get_quantity(
+            data.get("packs_received"),
+            "Packs received"
+        )
+
+        if not batch_number:
+            raise ValueError("Batch number is required.")
+
+        if not expiry_date:
+            raise ValueError("Expiry date is required.")
+
+        parsed_expiry = date.fromisoformat(expiry_date)
+
+        if parsed_expiry < date.today():
+            raise ValueError("Expiry date cannot be in the past.")
+
+        connection = get_db_connection()
+        connection.start_transaction()
+        cursor = connection.cursor(dictionary=True)
+
+        cursor.execute("""
+            SELECT medicine_id, units_per_pack
+            FROM medicines
+            WHERE medicine_id = %s
+            FOR UPDATE
+        """, (medicine_id,))
+
+        medicine = cursor.fetchone()
+
+        if not medicine:
+            raise ValueError("Medicine not found.")
+
+        units_per_pack = Decimal(
+            str(medicine["units_per_pack"])
+        )
+
+        if units_per_pack <= 0:
+            raise ValueError("Invalid units per pack.")
+
+        quantity_received = packs_received * units_per_pack
+
+        stock_before = get_total_stock(cursor, medicine_id)
+
+        cursor.execute("""
+            INSERT INTO batches (
+                medicine_id,
+                batch_number,
+                expiry_date,
+                packs_received,
+                units_per_pack_snapshot,
+                quantity_received,
+                quantity_available
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+        """, (
+            medicine_id,
+            batch_number,
+            expiry_date,
+            packs_received,
+            units_per_pack,
+            quantity_received,
+            quantity_received
+        ))
+
+        batch_id = cursor.lastrowid
+        stock_after = stock_before + quantity_received
+
+        cursor.execute("""
+            INSERT INTO stock_movements (
+                medicine_id,
+                batch_id,
+                movement_type,
+                quantity,
+                stock_before,
+                stock_after,
+                reference_number,
+                notes
+            )
+            VALUES (%s, %s, 'STOCK_IN', %s, %s, %s, %s, %s)
+        """, (
+            medicine_id,
+            batch_id,
+            quantity_received,
+            stock_before,
+            stock_after,
+            data.get("reference_number"),
+            data.get("notes", "New stock received")
+        ))
+
+        connection.commit()
+
+        return jsonify({
+            "status": "success",
+            "message": "Stock received successfully.",
+            "batch_id": batch_id,
+            "quantity_received": float(quantity_received),
+            "available_stock": float(stock_after)
+        }), 201
+
+    except (ValueError, TypeError) as e:
+        if connection:
+            connection.rollback()
+
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 400
+
+    except Exception as e:
+        if connection:
+            connection.rollback()
+
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+    finally:
+        close_db(connection, cursor)
+
+
+# 4. REDUCE STOCK FROM A SELECTED BATCH
+@stock_bp.route("/api/stock/reduce", methods=["POST"])
+def reduce_stock():
+
+    connection = None
+    cursor = None
+
+    try:
+        data = request.get_json(silent=True) or {}
+
+        batch_id = int(data.get("batch_id"))
+
+        quantity = get_quantity(
+            data.get("quantity"),
+            "Quantity"
+        )
+
+        movement_type = data.get(
+            "movement_type",
+            "ADJUSTMENT_OUT"
+        )
+
+        if movement_type not in ("STOCK_OUT", "ADJUSTMENT_OUT"):
+            raise ValueError("Invalid stock reduction type.")
+
+        connection = get_db_connection()
+        connection.start_transaction()
+        cursor = connection.cursor(dictionary=True)
+
+        cursor.execute("""
+            SELECT
+                batch_id,
+                medicine_id,
+                quantity_available
+            FROM batches
+            WHERE batch_id = %s
+            FOR UPDATE
+        """, (batch_id,))
+
+        batch = cursor.fetchone()
+
+        if not batch:
+            raise ValueError("Batch not found.")
+
+        medicine_id = batch["medicine_id"]
+
+        stock_before = get_total_stock(cursor, medicine_id)
+
+        batch_stock = Decimal(
+            str(batch["quantity_available"])
+        )
+
+        if quantity > batch_stock:
+            raise ValueError(
+                "Reduction quantity exceeds the selected batch stock."
+            )
+
+        cursor.execute("""
+            UPDATE batches
+            SET quantity_available = quantity_available - %s
+            WHERE batch_id = %s
+        """, (quantity, batch_id))
+
+        stock_after = stock_before - quantity
+
+        cursor.execute("""
+            INSERT INTO stock_movements (
+                medicine_id,
+                batch_id,
+                movement_type,
+                quantity,
+                stock_before,
+                stock_after,
+                reference_number,
+                notes
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        """, (
+            medicine_id,
+            batch_id,
+            movement_type,
+            quantity,
+            stock_before,
+            stock_after,
+            data.get("reference_number"),
+            data.get("notes", "Manual stock reduction")
+        ))
+
+        connection.commit()
+
+        return jsonify({
+            "status": "success",
+            "message": "Stock reduced successfully.",
+            "available_stock": float(stock_after)
+        })
+
+    except (ValueError, TypeError) as e:
+        if connection:
+            connection.rollback()
+
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 400
+
+    except Exception as e:
+        if connection:
+            connection.rollback()
+
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+    finally:
+        close_db(connection, cursor)
+
+
+# 5. VIEW STOCK MOVEMENT HISTORY
+@stock_bp.route("/api/stock/movements", methods=["GET"])
+def get_stock_movements():
+
+    connection = None
+    cursor = None
+
+    try:
+        connection = get_db_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        medicine_id = request.args.get("medicine_id")
+
+        query = """
+            SELECT
+                sm.movement_id,
+                sm.medicine_id,
+                m.medicine_name,
+                sm.batch_id,
+                b.batch_number,
+                sm.movement_type,
+                sm.quantity,
+                sm.stock_before,
+                sm.stock_after,
+                sm.reference_number,
+                sm.notes,
+                sm.created_at
+            FROM stock_movements sm
+            JOIN medicines m
+                ON sm.medicine_id = m.medicine_id
+            LEFT JOIN batches b
+                ON sm.batch_id = b.batch_id
+        """
+
+        if medicine_id:
+            query += " WHERE sm.medicine_id = %s"
+            query += " ORDER BY sm.created_at DESC"
+            cursor.execute(query, (int(medicine_id),))
+        else:
+            query += " ORDER BY sm.created_at DESC"
+            cursor.execute(query)
+
+        movements = cursor.fetchall()
+
+        return jsonify({
+            "status": "success",
+            "movements": movements
+        })
+
+    except Exception as e:
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+    finally:
+        close_db(connection, cursor)
+
+
+# 6. VIEW LOW-STOCK AND OUT-OF-STOCK ALERTS
+@stock_bp.route("/api/stock/alerts", methods=["GET"])
+def get_stock_alerts():
+
+    connection = None
+    cursor = None
+
+    try:
+        connection = get_db_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        cursor.execute("""
+            SELECT *
+            FROM low_stock_alerts
+        """)
+
+        low_stock = cursor.fetchall()
+
+        cursor.execute("""
+            SELECT
+                m.medicine_id,
+                m.medicine_name,
+                COALESCE(SUM(b.quantity_available), 0)
+                    AS available_stock
+            FROM medicines m
+            LEFT JOIN batches b
+                ON m.medicine_id = b.medicine_id
+            GROUP BY m.medicine_id, m.medicine_name
+            HAVING COALESCE(SUM(b.quantity_available), 0) = 0
+            ORDER BY m.medicine_name
+        """)
+
+        out_of_stock = cursor.fetchall()
+
+        return jsonify({
+            "status": "success",
+            "low_stock": low_stock,
+            "out_of_stock": out_of_stock
+        })
+
+    except Exception as e:
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+    finally:
+        close_db(connection, cursor)
+  ================================================================================================================================
+  STOCK.HTML 
+
+  <!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>Stock Management</title>
+
+    <link
+        href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+        rel="stylesheet"
+    >
+
+    <link
+        rel="stylesheet"
+        href="{{ url_for('static', filename='css/dashboard.css') }}"
+    >
+</head>
+
+<body>
+
+<div class="container-fluid py-4 px-4">
+
+    <!-- PAGE HEADER -->
+    <div class="d-flex justify-content-between align-items-center mb-4">
+
+        <div>
+            <h2>Stock Management</h2>
+            <p class="text-muted mb-0">
+                Manage medicine stock, batches and stock movements.
+            </p>
+        </div>
+
+        <a href="/" class="btn btn-secondary">
+            Back to Dashboard
+        </a>
+
+    </div>
+
+    <!-- SUMMARY CARDS -->
+    <div class="row g-3 mb-4">
+
+        <div class="col-md-4">
+            <div class="card shadow-sm">
+                <div class="card-body">
+                    <h6 class="text-muted">Total Medicines</h6>
+                    <h3 id="totalMedicines">0</h3>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-md-4">
+            <div class="card shadow-sm">
+                <div class="card-body">
+                    <h6 class="text-muted">Total Available Units</h6>
+                    <h3 id="totalStock">0</h3>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-md-4">
+            <div class="card shadow-sm">
+                <div class="card-body">
+                    <h6 class="text-muted">Out of Stock Medicines</h6>
+                    <h3 id="outOfStockCount" class="text-danger">0</h3>
+                </div>
+            </div>
+        </div>
+
+    </div>
+
+    <div id="stockMessage" class="mb-3"></div>
+
+    <!-- STOCK FORMS -->
+    <div class="row g-4 mb-4">
+
+        <!-- RECEIVE STOCK -->
+        <div class="col-lg-6">
+
+            <div class="card shadow-sm h-100">
+
+                <div class="card-header bg-success text-white">
+                    <h5 class="mb-0">Receive New Stock</h5>
+                </div>
+
+                <div class="card-body">
+
+                    <form id="receiveStockForm">
+
+                        <div class="mb-3">
+                            <label class="form-label">Medicine *</label>
+
+                            <select
+                                class="form-select"
+                                name="medicine_id"
+                                id="receiveMedicine"
+                                required
+                            >
+                                <option value="">Select Medicine</option>
+                            </select>
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">Batch Number *</label>
+
+                            <input
+                                type="text"
+                                class="form-control"
+                                name="batch_number"
+                                required
+                            >
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">Expiry Date *</label>
+
+                            <input
+                                type="date"
+                                class="form-control"
+                                name="expiry_date"
+                                id="expiryDate"
+                                required
+                            >
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">Packs Received *</label>
+
+                            <input
+                                type="number"
+                                class="form-control"
+                                name="packs_received"
+                                min="0.001"
+                                step="0.001"
+                                required
+                            >
+
+                            <small class="text-muted">
+                                Stock will be converted into base units
+                                using the medicine's units per pack.
+                            </small>
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">Reference Number</label>
+
+                            <input
+                                type="text"
+                                class="form-control"
+                                name="reference_number"
+                                placeholder="Invoice or reference number"
+                            >
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">Notes</label>
+
+                            <textarea
+                                class="form-control"
+                                name="notes"
+                                rows="2"
+                            ></textarea>
+                        </div>
+
+                        <button
+                            type="submit"
+                            class="btn btn-success"
+                            id="receiveStockBtn"
+                        >
+                            Receive Stock
+                        </button>
+
+                    </form>
+
+                </div>
+
+            </div>
+
+        </div>
+
+
+        <!-- REDUCE STOCK -->
+        <div class="col-lg-6">
+
+            <div class="card shadow-sm h-100">
+
+                <div class="card-header bg-danger text-white">
+                    <h5 class="mb-0">Reduce / Adjust Stock</h5>
+                </div>
+
+                <div class="card-body">
+
+                    <form id="reduceStockForm">
+
+                        <div class="mb-3">
+                            <label class="form-label">Medicine *</label>
+
+                            <select
+                                class="form-select"
+                                id="reduceMedicine"
+                                required
+                            >
+                                <option value="">Select Medicine</option>
+                            </select>
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">Batch *</label>
+
+                            <select
+                                class="form-select"
+                                name="batch_id"
+                                id="reduceBatch"
+                                required
+                            >
+                                <option value="">Select Batch</option>
+                            </select>
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">Quantity to Reduce *</label>
+
+                            <input
+                                type="number"
+                                class="form-control"
+                                name="quantity"
+                                min="0.001"
+                                step="0.001"
+                                required
+                            >
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">Movement Type *</label>
+
+                            <select
+                                class="form-select"
+                                name="movement_type"
+                                required
+                            >
+                                <option value="ADJUSTMENT_OUT">
+                                    Stock Adjustment
+                                </option>
+
+                                <option value="STOCK_OUT">
+                                    Other Stock Out
+                                </option>
+                            </select>
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">Reference Number</label>
+
+                            <input
+                                type="text"
+                                class="form-control"
+                                name="reference_number"
+                            >
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">Reason / Notes</label>
+
+                            <textarea
+                                class="form-control"
+                                name="notes"
+                                rows="2"
+                            ></textarea>
+                        </div>
+
+                        <button
+                            type="submit"
+                            class="btn btn-danger"
+                            id="reduceStockBtn"
+                        >
+                            Reduce Stock
+                        </button>
+
+                    </form>
+
+                </div>
+
+            </div>
+
+        </div>
+
+    </div>
+
+
+    <!-- CURRENT STOCK TABLE -->
+    <div class="card shadow-sm mb-4">
+
+        <div class="card-body">
+
+            <h5 class="mb-3">Current Medicine Stock</h5>
+
+            <div class="table-responsive">
+
+                <table class="table table-bordered table-hover align-middle">
+
+                    <thead class="table-light">
+                        <tr>
+                            <th>ID</th>
+                            <th>Medicine Name</th>
+                            <th>Medicine Code</th>
+                            <th>Available Stock</th>
+                            <th>Base Unit</th>
+                            <th>Reorder Level</th>
+                            <th>Status</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+
+                    <tbody id="stockTableBody">
+
+                        <tr>
+                            <td colspan="8" class="text-center">
+                                Loading stock...
+                            </td>
+                        </tr>
+
+                    </tbody>
+
+                </table>
+
+            </div>
+
+        </div>
+
+    </div>
+
+
+    <!-- ALERTS -->
+    <div class="card shadow-sm mb-4">
+
+        <div class="card-body">
+
+            <h5 class="mb-3">Stock Alerts</h5>
+
+            <div id="stockAlerts">
+                Loading alerts...
+            </div>
+
+        </div>
+
+    </div>
+
+
+    <!-- BATCH DETAILS -->
+    <div class="card shadow-sm mb-4">
+
+        <div class="card-body">
+
+            <h5 class="mb-3">Batch Details</h5>
+
+            <div class="table-responsive">
+
+                <table class="table table-bordered table-hover">
+
+                    <thead class="table-light">
+                        <tr>
+                            <th>Batch ID</th>
+                            <th>Medicine</th>
+                            <th>Batch Number</th>
+                            <th>Expiry Date</th>
+                            <th>Received Quantity</th>
+                            <th>Available Quantity</th>
+                            <th>Received Date</th>
+                        </tr>
+                    </thead>
+
+                    <tbody id="batchTableBody">
+
+                        <tr>
+                            <td colspan="7" class="text-center">
+                                Select a medicine to view its batches.
+                            </td>
+                        </tr>
+
+                    </tbody>
+
+                </table>
+
+            </div>
+
+        </div>
+
+    </div>
+
+
+    <!-- STOCK MOVEMENT HISTORY -->
+    <div class="card shadow-sm mb-4">
+
+        <div class="card-body">
+
+            <h5 class="mb-3">Stock Movement History</h5>
+
+            <div class="table-responsive">
+
+                <table class="table table-bordered table-hover">
+
+                    <thead class="table-light">
+                        <tr>
+                            <th>Date</th>
+                            <th>Medicine</th>
+                            <th>Batch</th>
+                            <th>Movement Type</th>
+                            <th>Quantity</th>
+                            <th>Stock Before</th>
+                            <th>Stock After</th>
+                            <th>Reference</th>
+                            <th>Notes</th>
+                        </tr>
+                    </thead>
+
+                    <tbody id="movementTableBody">
+
+                        <tr>
+                            <td colspan="9" class="text-center">
+                                Loading movement history...
+                            </td>
+                        </tr>
+
+                    </tbody>
+
+                </table>
+
+            </div>
+
+        </div>
+
+    </div>
+
+</div>
+
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+
+<script src="{{ url_for('static', filename='js/stock.js') }}"></script>
+
+</body>
+</html>
+
+=============================================================================================================================
+
+STOCK.JS
+
+document.addEventListener("DOMContentLoaded", function () {
+
+    const stockTableBody = document.getElementById("stockTableBody");
+    const batchTableBody = document.getElementById("batchTableBody");
+    const movementTableBody = document.getElementById("movementTableBody");
+
+    const receiveMedicine = document.getElementById("receiveMedicine");
+    const reduceMedicine = document.getElementById("reduceMedicine");
+    const reduceBatch = document.getElementById("reduceBatch");
+
+    const receiveStockForm = document.getElementById("receiveStockForm");
+    const reduceStockForm = document.getElementById("reduceStockForm");
+
+    const stockMessage = document.getElementById("stockMessage");
+
+    let medicines = [];
+
+    function showMessage(message, type = "success") {
+        stockMessage.innerHTML = "";
+
+        const alert = document.createElement("div");
+        alert.className = `alert alert-${type}`;
+        alert.textContent = message;
+
+        stockMessage.appendChild(alert);
+
+        window.scrollTo({
+            top: 0,
+            behavior: "smooth"
+        });
+    }
+
+    async function apiRequest(url, options = {}) {
+
+        const response = await fetch(url, options);
+
+        const result = await response.json();
+
+        if (!response.ok || result.status !== "success") {
+            throw new Error(
+                result.message || "Something went wrong."
+            );
+        }
+
+        return result;
+    }
+
+    function createCell(row, value) {
+
+        const cell = document.createElement("td");
+
+        cell.textContent = value ?? "-";
+
+        row.appendChild(cell);
+
+        return cell;
+    }
+
+
+    // ==========================================
+    // LOAD CURRENT STOCK
+    // ==========================================
+
+    async function loadStock() {
+
+        try {
+
+            const result = await apiRequest("/api/stock");
+
+            medicines = result.medicines || [];
+
+            stockTableBody.innerHTML = "";
+
+            let totalStock = 0;
+            let outOfStock = 0;
+
+            medicines.forEach(medicine => {
+
+                const stock = Number(medicine.available_stock);
+
+                totalStock += stock;
+
+                if (stock === 0) {
+                    outOfStock++;
+                }
+
+                const reorderPercentage =
+                    Number(medicine.reorder_percentage || 0);
+
+                const safetyStock =
+                    Number(medicine.safety_stock || 0);
+
+                // Reorder level = safety stock + percentage
+                // of total received stock.
+                const totalReceived = Number(
+                    medicine.total_received || 0
+                );
+
+                const reorderLevel =
+                    safetyStock +
+                    (totalReceived * reorderPercentage / 100);
+
+                let status = "In Stock";
+                let badge = "bg-success";
+
+                if (stock === 0) {
+
+                    status = "Out of Stock";
+                    badge = "bg-danger";
+
+                } else if (stock <= reorderLevel) {
+
+                    status = "Low Stock";
+                    badge = "bg-warning text-dark";
+
+                }
+
+                const row = document.createElement("tr");
+
+                createCell(row, medicine.medicine_id);
+                createCell(row, medicine.medicine_name);
+                createCell(row, medicine.medicine_code);
+                createCell(row, stock.toFixed(3));
+                createCell(row, medicine.base_unit);
+                createCell(row, reorderLevel.toFixed(3));
+
+                const statusCell = document.createElement("td");
+
+                const statusBadge = document.createElement("span");
+
+                statusBadge.className = `badge ${badge}`;
+                statusBadge.textContent = status;
+
+                statusCell.appendChild(statusBadge);
+                row.appendChild(statusCell);
+
+                const actionCell = document.createElement("td");
+
+                const batchButton = document.createElement("button");
+
+                batchButton.type = "button";
+                batchButton.className = "btn btn-sm btn-primary";
+                batchButton.textContent = "View Batches";
+
+                batchButton.addEventListener("click", function () {
+                    loadBatches(medicine.medicine_id);
+                });
+
+                actionCell.appendChild(batchButton);
+                row.appendChild(actionCell);
+
+                stockTableBody.appendChild(row);
+
+            });
+
+            document.getElementById("totalMedicines").textContent =
+                medicines.length;
+
+            document.getElementById("totalStock").textContent =
+                totalStock.toFixed(3);
+
+            document.getElementById("outOfStockCount").textContent =
+                outOfStock;
+
+            populateMedicineDropdowns();
+
+        } catch (error) {
+
+            stockTableBody.innerHTML = `
+                <tr>
+                    <td colspan="8" class="text-center text-danger">
+                        ${error.message}
+                    </td>
+                </tr>
+            `;
+
+        }
+
+    }
+
+
+    // ==========================================
+    // POPULATE MEDICINE DROPDOWNS
+    // ==========================================
+
+    function populateMedicineDropdowns() {
+
+        receiveMedicine.innerHTML =
+            '<option value="">Select Medicine</option>';
+
+        reduceMedicine.innerHTML =
+            '<option value="">Select Medicine</option>';
+
+        medicines.forEach(medicine => {
+
+            const option1 = document.createElement("option");
+
+            option1.value = medicine.medicine_id;
+            option1.textContent = medicine.medicine_name;
+
+            receiveMedicine.appendChild(option1);
+
+            const option2 = document.createElement("option");
+
+            option2.value = medicine.medicine_id;
+            option2.textContent = medicine.medicine_name;
+
+            reduceMedicine.appendChild(option2);
+
+        });
+
+    }
+
+
+    // ==========================================
+    // LOAD BATCH DETAILS
+    // ==========================================
+
+    async function loadBatches(medicineId) {
+
+        try {
+
+            const result = await apiRequest(
+                `/api/stock/medicine/${medicineId}/batches`
+            );
+
+            batchTableBody.innerHTML = "";
+
+            const medicine = medicines.find(
+                item => Number(item.medicine_id) === Number(medicineId)
+            );
+
+            if (!result.batches.length) {
+
+                batchTableBody.innerHTML = `
+                    <tr>
+                        <td colspan="7" class="text-center">
+                            No batches found.
+                        </td>
+                    </tr>
+                `;
+
+                return;
+            }
+
+            result.batches.forEach(batch => {
+
+                const row = document.createElement("tr");
+
+                createCell(row, batch.batch_id);
+                createCell(row, medicine?.medicine_name);
+                createCell(row, batch.batch_number);
+                createCell(row, batch.expiry_date);
+                createCell(
+                    row,
+                    Number(batch.quantity_received).toFixed(3)
+                );
+                createCell(
+                    row,
+                    Number(batch.quantity_available).toFixed(3)
+                );
+                createCell(row, batch.received_date);
+
+                batchTableBody.appendChild(row);
+
+            });
+
+        } catch (error) {
+
+            showMessage(error.message, "danger");
+
+        }
+
+    }
+
+
+    // ==========================================
+    // LOAD BATCHES FOR STOCK REDUCTION
+    // ==========================================
+
+    reduceMedicine.addEventListener("change", async function () {
+
+        const medicineId = this.value;
+
+        reduceBatch.innerHTML =
+            '<option value="">Select Batch</option>';
+
+        if (!medicineId) {
+            return;
+        }
+
+        try {
+
+            const result = await apiRequest(
+                `/api/stock/medicine/${medicineId}/batches`
+            );
+
+            result.batches.forEach(batch => {
+
+                if (Number(batch.quantity_available) <= 0) {
+                    return;
+                }
+
+                const option = document.createElement("option");
+
+                option.value = batch.batch_id;
+
+                option.textContent =
+                    `${batch.batch_number} | Available: ` +
+                    `${Number(batch.quantity_available).toFixed(3)} | ` +
+                    `Expiry: ${batch.expiry_date}`;
+
+                reduceBatch.appendChild(option);
+
+            });
+
+        } catch (error) {
+
+            showMessage(error.message, "danger");
+
+        }
+
+    });
+
+
+    // ==========================================
+    // RECEIVE NEW STOCK
+    // ==========================================
+
+    receiveStockForm.addEventListener("submit", async function (event) {
+
+        event.preventDefault();
+
+        const button = document.getElementById("receiveStockBtn");
+
+        const formData = new FormData(receiveStockForm);
+
+        const data = {
+
+            medicine_id: Number(formData.get("medicine_id")),
+
+            batch_number: formData.get("batch_number").trim(),
+
+            expiry_date: formData.get("expiry_date"),
+
+            packs_received: Number(formData.get("packs_received")),
+
+            reference_number:
+                formData.get("reference_number").trim(),
+
+            notes: formData.get("notes").trim()
+
+        };
+
+        button.disabled = true;
+        button.textContent = "Processing...";
+
+        try {
+
+            const result = await apiRequest("/api/stock/receive", {
+
+                method: "POST",
+
+                headers: {
+                    "Content-Type": "application/json"
+                },
+
+                body: JSON.stringify(data)
+
+            });
+
+            receiveStockForm.reset();
+
+            await refreshAll();
+
+            showMessage(
+                `${result.message} Quantity received: ` +
+                `${Number(result.quantity_received).toFixed(3)} units.`
+            );
+
+        } catch (error) {
+
+            showMessage(error.message, "danger");
+
+        } finally {
+
+            button.disabled = false;
+            button.textContent = "Receive Stock";
+
+        }
+
+    });
+
+
+    // ==========================================
+    // REDUCE STOCK
+    // ==========================================
+
+    reduceStockForm.addEventListener("submit", async function (event) {
+
+        event.preventDefault();
+
+        const button = document.getElementById("reduceStockBtn");
+
+        const formData = new FormData(reduceStockForm);
+
+        const data = {
+
+            batch_id: Number(formData.get("batch_id")),
+
+            quantity: Number(formData.get("quantity")),
+
+            movement_type: formData.get("movement_type"),
+
+            reference_number:
+                formData.get("reference_number").trim(),
+
+            notes: formData.get("notes").trim()
+
+        };
+
+        button.disabled = true;
+        button.textContent = "Processing...";
+
+        try {
+
+            const result = await apiRequest("/api/stock/reduce", {
+
+                method: "POST",
+
+                headers: {
+                    "Content-Type": "application/json"
+                },
+
+                body: JSON.stringify(data)
+
+            });
+
+            reduceStockForm.reset();
+
+            reduceBatch.innerHTML =
+                '<option value="">Select Batch</option>';
+
+            await refreshAll();
+
+            showMessage(
+                `${result.message} Remaining stock: ` +
+                `${Number(result.available_stock).toFixed(3)} units.`
+            );
+
+        } catch (error) {
+
+            showMessage(error.message, "danger");
+
+        } finally {
+
+            button.disabled = false;
+            button.textContent = "Reduce Stock";
+
+        }
+
+    });
+
+
+    // ==========================================
+    // LOAD ALERTS
+    // ==========================================
+
+    async function loadAlerts() {
+
+        const container = document.getElementById("stockAlerts");
+
+        try {
+
+            const result = await apiRequest("/api/stock/alerts");
+
+            container.innerHTML = "";
+
+            const lowStock = result.low_stock || [];
+            const outOfStock = result.out_of_stock || [];
+
+            if (!lowStock.length && !outOfStock.length) {
+
+                container.textContent = "No stock alerts.";
+
+                return;
+
+            }
+
+            outOfStock.forEach(item => {
+
+                const alert = document.createElement("div");
+
+                alert.className = "alert alert-danger";
+
+                alert.textContent =
+                    `${item.medicine_name} is out of stock.`;
+
+                container.appendChild(alert);
+
+            });
+
+            lowStock.forEach(item => {
+
+                const alert = document.createElement("div");
+
+                alert.className = "alert alert-warning";
+
+                alert.textContent =
+                    `${item.medicine_name}: Low stock. ` +
+                    `Available: ${item.available_stock}. ` +
+                    `Reorder level: ${item.reorder_level}.`;
+
+                container.appendChild(alert);
+
+            });
+
+        } catch (error) {
+
+            container.textContent = error.message;
+
+        }
+
+    }
+
+
+    // ==========================================
+    // LOAD MOVEMENT HISTORY
+    // ==========================================
+
+    async function loadMovements() {
+
+        try {
+
+            const result = await apiRequest("/api/stock/movements");
+
+            movementTableBody.innerHTML = "";
+
+            if (!result.movements.length) {
+
+                movementTableBody.innerHTML = `
+                    <tr>
+                        <td colspan="9" class="text-center">
+                            No stock movements recorded yet.
+                        </td>
+                    </tr>
+                `;
+
+                return;
+
+            }
+
+            result.movements.forEach(movement => {
+
+                const row = document.createElement("tr");
+
+                createCell(row, movement.created_at);
+                createCell(row, movement.medicine_name);
+                createCell(row, movement.batch_number);
+                createCell(row, movement.movement_type);
+
+                createCell(
+                    row,
+                    Number(movement.quantity).toFixed(3)
+                );
+
+                createCell(
+                    row,
+                    Number(movement.stock_before).toFixed(3)
+                );
+
+                createCell(
+                    row,
+                    Number(movement.stock_after).toFixed(3)
+                );
+
+                createCell(row, movement.reference_number);
+                createCell(row, movement.notes);
+
+                movementTableBody.appendChild(row);
+
+            });
+
+        } catch (error) {
+
+            movementTableBody.innerHTML = `
+                <tr>
+                    <td colspan="9" class="text-center text-danger">
+                        ${error.message}
+                    </td>
+                </tr>
+            `;
+
+        }
+
+    }
+
+
+    // ==========================================
+    // REFRESH ALL DATA
+    // ==========================================
+
+    async function refreshAll() {
+
+        await loadStock();
+
+        await loadAlerts();
+
+        await loadMovements();
+
+    }
+
+
+    // INITIAL LOAD
+
+    refreshAll();
+
+});
+
+-===========================================================================================================================
+
+DASHBOARD.HTML
+
+
+```html
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1.0">
+
+    <title>Pharmacy Management System</title>
+
+    <!-- Bootstrap CSS -->
+    <link
+        href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+        rel="stylesheet">
+
+    <!-- Custom CSS -->
+    <link
+        rel="stylesheet"
+        href="{{ url_for('static', filename='css/dashboard.css') }}">
+
+</head>
+
+<body>
+
+    <div class="dashboard-wrapper">
+
+        <!-- SIDEBAR -->
+        <aside class="sidebar">
+
+            <h4 class="brand">MediCare Pharmacy</h4>
+
+            <p class="sidebar-label">MAIN MENU</p>
+
+            <a href="/" class="nav-link active">
+                Dashboard
+            </a>
+
+            <a href="{{ url_for('medicines.medicines_page') }}"
+               class="nav-link">
+                Medicines
+            </a>
+
+            <!-- INVENTORY / STOCK MANAGEMENT -->
+            <a href="{{ url_for('stock_page') }}"
+               class="nav-link">
+                Inventory
+            </a>
+
+            <a href="#" class="nav-link">
+                Sales
+            </a>
+
+            <a href="#" class="nav-link">
+                Purchases
+            </a>
+
+            <a href="#" class="nav-link">
+                Suppliers
+            </a>
+
+            <p class="sidebar-label">MANAGEMENT</p>
+
+            <a href="#" class="nav-link">
+                Notifications
+            </a>
+
+            <a href="#" class="nav-link">
+                Reports
+            </a>
+
+            <a href="#" class="nav-link">
+                Settings
+            </a>
+
+        </aside>
+
+
+        <!-- MAIN CONTENT -->
+        <main class="main-content">
+
+            <!-- HEADER -->
+            <header class="top-header">
+
+                <div>
+                    <h3>Dashboard</h3>
+
+                    <p>
+                        Welcome to your Pharmacy Management System.
+                    </p>
+                </div>
+
+                <div class="admin-info">
+                    Administrator
+                </div>
+
+            </header>
+
+
+            <!-- DASHBOARD CARDS -->
+            <section class="dashboard-cards">
+
+                <!-- Total Medicines -->
+                <div class="summary-card">
+
+                    <div class="card-icon">💊</div>
+
+                    <h6>Total Medicines</h6>
+
+                    <h2 id="totalMedicines">Loading...</h2>
+
+                    <p>Registered medicines</p>
+
+                </div>
+
+
+                <!-- Available Stock -->
+                <div class="summary-card">
+
+                    <div class="card-icon">📦</div>
+
+                    <h6>Available Stock</h6>
+
+                    <h2 id="availableStock">Loading...</h2>
+
+                    <p>Total available units</p>
+
+                </div>
+
+
+                <!-- Today's Sales -->
+                <div class="summary-card">
+
+                    <div class="card-icon">🛒</div>
+
+                    <h6>Today's Sales</h6>
+
+                    <h2 id="todaySales">Loading...</h2>
+
+                    <p>Total sales amount</p>
+
+                </div>
+
+
+                <!-- Transactions -->
+                <div class="summary-card">
+
+                    <div class="card-icon">🧾</div>
+
+                    <h6>Today's Transactions</h6>
+
+                    <h2 id="todayTransactions">Loading...</h2>
+
+                    <p>Completed transactions</p>
+
+                </div>
+
+            </section>
+
+
+            <!-- PHARMACY OVERVIEW -->
+            <section class="content-section">
+
+                <div class="section-heading">
+
+                    <h5>Pharmacy Overview</h5>
+
+                    <span>Live database information</span>
+
+                </div>
+
+
+                <div class="overview-box">
+
+                    <div>
+
+                        <h6>Today's Units Sold</h6>
+
+                        <h3 id="todayUnitsSold">Loading...</h3>
+
+                    </div>
+
+
+                    <div>
+
+                        <h6>Database Connection</h6>
+
+                        <span class="status-active">
+                            Connected
+                        </span>
+
+                    </div>
+
+                </div>
+
+            </section>
+
+
+            <!-- FOOTER -->
+            <footer>
+
+                Pharmacy Inventory Management System
+
+            </footer>
+
+        </main>
+
+    </div>
+
+
+    <!-- Dashboard JavaScript -->
+    <script
+        src="{{ url_for('static', filename='js/dashboard.js') }}">
+    </script>
+
+</body>
+
+</html>
